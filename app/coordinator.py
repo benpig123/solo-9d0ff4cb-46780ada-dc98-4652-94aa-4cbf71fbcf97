@@ -21,6 +21,7 @@ from .schemas import (
     CoordinatedQueryRequest,
     CoordinatedQueryResponse,
     ManifestInfo,
+    ScheduleStatus,
     ShardHealth,
     ShardQueryRequest,
     ShardResult,
@@ -78,11 +79,22 @@ def create_app() -> FastAPI:
         query_id = str(uuid.uuid4())
         async with _client() as client:
             # ---- 步骤 1：查询开始时固定清单版本 ----
+            # 显式指定版本：直接取该版本，预约安排不影响本次查询；
+            # 未指定版本：问注册表 /schedule，按“当时生效”的版本（预约优先于常规版）。
+            effective_source = None
+            active_reservation_id = None
             try:
                 if body.version:
                     resp = await client.get(f"{REGISTRY_URL}/manifests/{body.version}")
                 else:
-                    resp = await client.get(f"{REGISTRY_URL}/manifests/current")
+                    sched_resp = await client.get(f"{REGISTRY_URL}/schedule")
+                    sched_resp.raise_for_status()
+                    schedule = ScheduleStatus.model_validate(sched_resp.json())
+                    effective_source = schedule.effective_source
+                    active_reservation_id = schedule.active_reservation_id
+                    resp = await client.get(
+                        f"{REGISTRY_URL}/manifests/{schedule.effective_version}"
+                    )
                 resp.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 raise HTTPException(
@@ -94,7 +106,19 @@ def create_app() -> FastAPI:
 
             manifest = ManifestInfo.model_validate(resp.json())
             digest_set = set(manifest.image_digests)
-            notes = [f"查询 {query_id} 已固定清单版本 {manifest.version}，途中换版不影响本次查询"]
+            if body.version:
+                pin_note = f"查询 {query_id} 显式固定清单版本 {manifest.version}，途中换版不影响本次查询"
+            elif effective_source == "reservation":
+                pin_note = (
+                    f"查询 {query_id} 按生效预约 {active_reservation_id} 固定清单版本 "
+                    f"{manifest.version}，途中换版不影响本次查询"
+                )
+            else:
+                pin_note = (
+                    f"查询 {query_id} 无有效预约，按常规激活版本 {manifest.version} 固定清单，"
+                    "途中换版不影响本次查询"
+                )
+            notes = [pin_note]
 
             # ---- 步骤 2：并发扇出到所有分片 ----
             results = await asyncio.gather(
@@ -150,9 +174,27 @@ def create_app() -> FastAPI:
             shards=results,
             matched_rows=matched_rows,
             notes=notes,
+            effective_source=effective_source,
+            active_reservation_id=active_reservation_id,
         )
         _jobs[query_id] = response.model_dump()
         return response
+
+    @app.get("/schedule", response_model=ScheduleStatus)
+    async def get_schedule():
+        """透传注册表的版本视图：当前生效版本 + 下一次实际换版。"""
+        try:
+            async with _client() as client:
+                resp = await client.get(f"{REGISTRY_URL}/schedule")
+                resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=404 if exc.response.status_code == 404 else 502,
+                detail=f"获取版本视图失败: {exc.response.text}",
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"清单注册表不可达: {exc}")
+        return ScheduleStatus.model_validate(resp.json())
 
     @app.get("/queries/{query_id}", response_model=CoordinatedQueryResponse)
     def get_query(query_id: str):
